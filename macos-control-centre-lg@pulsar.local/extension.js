@@ -8,6 +8,7 @@ import Soup from 'gi://Soup?version=3.0';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {TogglePillTile, MediaSquareTile, CircleTile, SliderBar} from './controlCenter.js';
+import {jiggle} from './jiggle.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 import * as Volume from 'resource:///org/gnome/shell/ui/status/volume.js';
@@ -314,17 +315,17 @@ const ANIM_DEFAULT = {
     // The arrival has two phases: first they overshoot the final
     // size a little (enterOvershoot), then they settle -> "liquid" effect.
     enterBase: 0,         // initial delay (ms)
-    enterStep: 12,        // delay between two consecutive tiles (ms)
-    enterDuration: 180,   // arrival duration (ms)
-    enterSettle: 80,      // final settle duration (ms)
-    enterScale: 0.90,     // starting scale (1 = fade only)
-    enterRise: 8,         // how many px they rise from (0 = none)
-    enterOvershoot: 1.02, // how much they overshoot before settling
+    enterStep: 14,        // delay between two consecutive tiles (ms)
+    enterDuration: 240,   // arrival duration (ms)
+    enterSettle: 80,      // unused since the per-tile jiggle is the settle
+    enterScale: 0.94,     // starting scale (1 = fade only)
+    enterRise: 26,        // how many px above their place they come from
+    enterOvershoot: 1.02, // unused: the jiggle overshoots
 
     // Press: it compresses the MOMENT you press (not on release) and comes
     // back up with a soft bounce.
-    pressScale: 0.94,     // how much it compresses
-    pressSquash: 0.03,    // extra vertical squash (0 = uniform)
+    pressScale: 0.92,     // how much it compresses
+    pressSquash: 0.06,    // extra vertical squash (0 = uniform)
     pressDown: 90,        // time to compress (ms)
     pressUp: 260,         // time to come back up (ms)
     pressOvershoot: 1.02, // comes back slightly past the final size
@@ -344,13 +345,22 @@ const ANIM_DEFAULT = {
     sliderLift: 1.02,
     sliderUp: 140,
     sliderDown: 240,
+
+    // The whole panel wobbles for a moment when it opens (the same jiggle the
+    // GTK buttons have: it overshoots and settles, with the two axes slightly
+    // out of step). Peak deviation in scale units: 0.05 = 5%, 0 = off.
+    jiggle: 0.05,
 };
 
 const ANIM_PREVIOUS_DEFAULT = {
+    // The first jiggle was 1.8%: measured in a live shell, and invisible. A
+    // file still carrying that value is upgraded; any other value is yours.
+    jiggle: 0.018,
     enterBase: 20,
     enterStep: 20,
     enterDuration: 280,
     enterSettle: 150,
+    pressSquash: 0.045,   // a wetter press now, so the old value is upgraded
 };
 
 let _anim = {...ANIM_DEFAULT};
@@ -363,6 +373,12 @@ function loadAnim() {
         const json = JSON.parse(new TextDecoder().decode(bytes));
         let migrated = false;
         for (const k of Object.keys(ANIM_DEFAULT)) {
+            // A knob added by a later version: written into the file, so it can
+            // be edited like all the others.
+            if (!(k in json)) {
+                json[k] = ANIM_DEFAULT[k];
+                migrated = true;
+            }
             // Only values of the same type are accepted: a typo cannot break anything.
             if (typeof json[k] !== typeof ANIM_DEFAULT[k])
                 continue;
@@ -414,14 +430,66 @@ function animOn(a) {
     return !!a && _anim.enabled;
 }
 
+/* The wobble of one piece as it lands in the opening cascade. No two pieces
+ * land the same way: a 70px circle rings quicker and a little stronger than the
+ * full-width slider, and three strengths alternate down the cascade, so a row
+ * never repeats the beat of the one above it. All of it comes from the piece's
+ * own size and its place in the cascade, never from a random number: the same
+ * layout always opens the same way. */
+function entryJiggle(a, i) {
+    let w = 70;
+    let h = 70;
+    try {
+        w = Math.max(1, a.width);
+        h = Math.max(1, a.height);
+    } catch (e) { /* not laid out yet: a round block's size */ }
+    // 0 for a round block, 1 for the full-width slider: the big glass has more
+    // to move, so it oscillates slower and less far.
+    const heavy = Math.max(0, Math.min(1, (Math.hypot(w, h) - 100) / 220));
+    const beat = i % 3;
+    return {
+        amp: _anim.jiggle * (0.82 + 0.12 * beat + 0.20 * (1 - heavy)),
+        cross: 0.38 + 0.10 * beat,
+        response: 0.24 + 0.13 * heavy + 0.035 * beat,
+        damping: 0.27 + 0.05 * beat,
+        swap: true,
+    };
+}
+
 /* Press. Every sequence ALWAYS ends at scale 1: so even if two animations
  * overlap, the final result is always correct. */
+
+/* Where the finger is, as the pivot of the squeeze. The glass dents under the
+ * pointer instead of shrinking around its own middle: the near edge barely
+ * moves, the far side comes in, and the shape reads as a soft material being
+ * pushed. Clamped so a press on the very border cannot collapse one corner. */
+function fingerPivot(a) {
+    try {
+        const [x, y] = global.get_pointer();
+        const [ax, ay] = a.get_transformed_position();
+        if (!Number.isFinite(ax) || !Number.isFinite(ay))
+            return [0.5, 0.5];
+        const w = Math.max(1, a.width);
+        const h = Math.max(1, a.height);
+        return [
+            Math.min(0.82, Math.max(0.18, (x - ax) / w)),
+            Math.min(0.82, Math.max(0.18, (y - ay) / h)),
+        ];
+    } catch (e) {
+        return [0.5, 0.5];
+    }
+}
 
 function pressDown(a) {
     if (!animOn(a))
         return;
     a._macPressed = true;
     a._macPopSyncPending = false;   // new interaction: the next click may spring
+    try {
+        const [px, py] = fingerPivot(a);
+        a.set_pivot_point(px, py);
+        a._macPressPivot = [px, py];
+    } catch (e) { /* not on the stage yet */ }
     try {
         a.ease({
             scale_x: _anim.pressScale,
@@ -439,10 +507,21 @@ function pressUp(a) {
         return;
     a._macPressed = false;
     const half = Math.max(1, Math.round(_anim.pressUp / 2));
+    const over = _anim.pressOvershoot;
+    const rest = () => {
+        // Back to the centre for everything that comes next: the entrance
+        // cascade, the jiggle and the morph all scale about the middle.
+        try {
+            a.set_pivot_point(0.5, 0.5);
+            a._macPressPivot = null;
+        } catch (e) { /* gone */ }
+    };
     try {
         a.ease({
-            scale_x: _anim.pressOvershoot,
-            scale_y: _anim.pressOvershoot,
+            // It comes back wider than it is tall: the material is elastic, it
+            // does not spring back on both axes at the same instant.
+            scale_x: over,
+            scale_y: 1 + (over - 1) * 0.55,
             duration: half,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
             onComplete: () => a.ease({
@@ -450,6 +529,7 @@ function pressUp(a) {
                 scale_y: 1,
                 duration: Math.max(1, _anim.pressUp - half),
                 mode: Clutter.AnimationMode.EASE_OUT_SINE,
+                onComplete: rest,
             }),
         });
     } catch (e) { /* actor already destroyed */ }
@@ -542,8 +622,9 @@ function wideTile(iconName, title, subtitle, extraClass, onToggle, onMenu) {
         icon: icon(iconName),
     }));
 
-    // Pressing the circle switches the tile on/off; pressing the text opens the
-    // detail sheet. Both compress the whole pill, not just the part you hit.
+    // As on iOS: the ICON DISC is the switch, and every other part of the pill
+    // opens the tile's own sheet. Both compress the whole pill, not just the
+    // part you hit.
     bindPress(tile.bubble, tile);
     tile.bubble.connect('clicked', () => {
         tile._macPopSyncPending = true;   // the following sync is the echo
@@ -552,6 +633,29 @@ function wideTile(iconName, title, subtitle, extraClass, onToggle, onMenu) {
     });
     bindPress(tile.textBtn, tile);
     tile.textBtn.connect('clicked', () => onMenu?.(tile));
+
+    /* Everything else in the pill (the margins, the space around the disc, the
+     * gaps beside the text) is not a control, so the press falls through to the
+     * tile itself: that is the "press anywhere" of iOS. A press that travels is
+     * a pull, not a tap — the same 6px threshold the pull uses — so dragging the
+     * pod does not open the sheet when you let go. */
+    let downX = 0;
+    let downY = 0;
+    tile.connect('button-press-event', (_a, ev) => {
+        const [x, y] = ev.get_coords();
+        downX = x;
+        downY = y;
+        pressDown(tile);
+        return Clutter.EVENT_PROPAGATE;
+    });
+    tile.connect('button-release-event', (_a, ev) => {
+        const [x, y] = ev.get_coords();
+        pressUp(tile);
+        if (Math.hypot(x - downX, y - downY) > 8)
+            return Clutter.EVENT_PROPAGATE;
+        onMenu?.(tile);
+        return Clutter.EVENT_STOP;
+    });
 
     tile._sub = tile.subLabel;
     tile._bubble = tile.bubble;
@@ -820,6 +924,12 @@ export default class MacControlCentre extends Extension {
             return;
         }
 
+        /* iPhone-style cascade: every piece falls in from above, one after the
+         * other from the top row downwards (the order of _enterActors is left
+         * to right, top to bottom), and EACH piece does its own jiggle the
+         * moment it lands — so the top one wobbles first. Nothing is animated at
+         * panel level: a single wobble on the whole box made every tile move
+         * together, which read as "they all dance". */
         list.forEach((a, i) => {
             if (!a)
                 return;
@@ -828,6 +938,8 @@ export default class MacControlCentre extends Extension {
             try {
                 a.remove_all_transitions();
                 a.opacity = 0;
+                // Small and high up, then down into place: the piece travels,
+                // it does not grow out of its own middle.
                 a.scale_x = _anim.enterScale;
                 a.scale_y = _anim.enterScale;
                 a.translation_y = -_anim.enterRise;
@@ -844,25 +956,24 @@ export default class MacControlCentre extends Extension {
                     // animation touches, so _macEntering is always cleared
                     // (even if you press a tile in the meantime).
                     opacity: 255,
-                    scale_x: _anim.enterOvershoot,
-                    scale_y: _anim.enterOvershoot,
+                    scale_x: 1,
+                    scale_y: 1,
                     translation_y: 0,
                     duration: _anim.enterDuration,
-                    mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                    mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
                     onComplete: () => {
                         a._macEntering = false;
-                        // Second phase: soft settle (the little "bounce" of the
-                        // arrival). Skipped if you are pressing at the same
-                        // time: then the press takes over, and it ends at
-                        // scale 1 anyway.
+                        // Pressed while landing: the press owns the scale now.
                         if (a._macPressed)
                             return;
-                        a.ease({
-                            scale_x: 1,
-                            scale_y: 1,
-                            duration: _anim.enterSettle,
-                            mode: Clutter.AnimationMode.EASE_OUT_SINE,
-                        });
+                        // Landed: the wobble IS the bounce of the arrival, and
+                        // it belongs to this piece only — with its own strength
+                        // and its own beat, so the panel does not pulse as one.
+                        if (_anim.jiggle > 0) {
+                            try {
+                                jiggle(a, entryJiggle(a, i));
+                            } catch (e) { /* ignore */ }
+                        }
                     },
                 });
             });

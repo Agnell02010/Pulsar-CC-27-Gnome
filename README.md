@@ -79,13 +79,21 @@ cd Pulsar-CC-27-Gnome
 ./install.sh
 ```
 
-The installer:
+The installer, with no questions asked:
 
 1. Copies the extension into `~/.local/share/gnome-shell/extensions/`.
-2. Enables the extension.
-3. Asks which **Liquid Glass** blur level to apply (recommended: `1`, light).
-4. Writes four launchers to `~/.local/share/applications`, for switching level later.
-5. Explains how to complete the installation by logging out and back in.
+2. Compiles the layout schema, whose default is the exact Pulsar OS layout.
+3. Installs the Pulsar OS defaults in `~/.config/pulsar-cc/` if missing:
+   `animazione.json` (animations and jelly jiggle), `posizione.json` (weather
+   place) and `preferiti.json`.
+4. Enables the extension and disables the stock Pulsar OS Control Centre.
+5. Writes four launchers to `~/.local/share/applications`, for switching
+   Liquid Glass blur level later.
+6. Explains how to complete the installation by logging out and back in.
+
+The glass levels, tints and optics come from the
+[Pulsar Liquid Glass](https://github.com/Agnell02010/Pulsar-Liquid-Glass)
+repository, which ships the exact Pulsar OS settings as its defaults.
 
 ### Manual Installation
 
@@ -95,11 +103,12 @@ If you prefer to install it manually:
 # 1. Install the extension
 mkdir -p ~/.local/share/gnome-shell/extensions
 cp -r macos-control-centre-lg@pulsar.local ~/.local/share/gnome-shell/extensions/
+glib-compile-schemas ~/.local/share/gnome-shell/extensions/macos-control-centre-lg@pulsar.local/schemas
 gnome-extensions enable macos-control-centre-lg@pulsar.local
 
-# 2. Apply the recommended Liquid Glass profile (light blur)
-dconf load /org/gnome/shell/extensions/liquid-glass/ \
-    < "liquid-glass/liquid_glass_settings(BLUR-1-LEGGERO).txt"
+# 2. Install the default configuration files if you do not have them yet
+mkdir -p ~/.config/pulsar-cc
+cp -n config/*.json ~/.config/pulsar-cc/
 
 # 3. Log out and back in (required on Wayland)
 ```
@@ -195,9 +204,10 @@ included — pass `--pieno`:
 ./liquid-glass/applica-profilo.sh 1 --pieno
 ```
 
-That is what a fresh machine needs, and what `install.sh` does when Liquid
-Glass has no settings yet. Re-running `install.sh` on an already tuned machine
-detects the existing settings and applies only the level, keeping the tuning.
+That is useful when you want a full snapshot back. A fresh Pulsar OS machine
+does not need it: the [Pulsar Liquid Glass](https://github.com/Agnell02010/Pulsar-Liquid-Glass)
+repository ships the exact current glass settings as its schema defaults and
+in `preset.dconf`.
 
 ### Key Settings
 
@@ -312,10 +322,18 @@ Log out and back in to complete the process.
 .
 ├── macos-control-centre-lg@pulsar.local/   # GNOME Shell extension
 │   ├── extension.js                        # Logic: panel, MPRIS, brightness, etc.
+│   ├── pannelli.js                         # Editable layout, pods and drag
+│   ├── controlCenter.js                    # Tiles, sliders and controls
+│   ├── jiggle.js                           # Jelly spring for tiles and pods
 │   ├── stylesheet.css                      # Styling: tiles, circles, sliders
+│   ├── schemas/                            # Layout schema (Pulsar OS default)
 │   ├── metadata.json
 │   ├── icons/                              # SF Symbols-inspired SVG icons
 │   └── *.png                               # Background bubbles / circles
+├── config/                                 # Pulsar OS defaults
+│   ├── animazione.json                     # Animation curve and jelly jiggle
+│   ├── posizione.json                      # Weather place
+│   └── preferiti.json                      # Favourite tracks
 ├── liquid-glass/                           # Liquid Glass blur levels
 │   ├── liquid_glass_settings(NO_BLUR).txt          # level 0
 │   ├── liquid_glass_settings(BLUR-05-MINIMO).txt   # level 0.5 (barely there)

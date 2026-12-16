@@ -10,7 +10,7 @@ UUID="macos-control-centre-lg@pulsar.local"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXT_SRC="$SRC_DIR/$UUID"
 EXT_DST="$HOME/.local/share/gnome-shell/extensions/$UUID"
-LG_PATH="/org/gnome/shell/extensions/liquid-glass/"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pulsar-cc"
 
 # --- colors ---
 if [ -t 1 ]; then
@@ -58,6 +58,34 @@ rm -rf "$EXT_DST"
 cp -r "$EXT_SRC" "$EXT_DST"
 ok "Extension copied ($(find "$EXT_DST" -type f | wc -l) files)"
 
+# --------------------------------------------------------- compile schema
+# The layout schema ships with the Pulsar OS layout (rows, spans and order)
+# as its default. Only an existing user layout in dconf overrides it.
+if command -v glib-compile-schemas >/dev/null 2>&1; then
+  if glib-compile-schemas "$EXT_DST/schemas" 2>/dev/null; then
+    ok "Layout schema compiled"
+  else
+    warn "glib-compile-schemas failed; keeping the pre-built schema."
+  fi
+fi
+
+# ----------------------------------------------------------- default files
+# Same animation curve, jiggle and weather place used in Pulsar OS. Existing
+# files are kept, so re-running the installer does not discard user tweaks.
+echo
+info "Installing default configuration in $CONFIG_DIR"
+mkdir -p "$CONFIG_DIR"
+for f in animazione.json posizione.json preferiti.json; do
+  if [ -f "$SRC_DIR/config/$f" ]; then
+    if [ ! -f "$CONFIG_DIR/$f" ]; then
+      cp "$SRC_DIR/config/$f" "$CONFIG_DIR/$f"
+      ok "Default $f installed"
+    else
+      info "$f already present, kept"
+    fi
+  fi
+done
+
 # ------------------------------------------------------------- enabling
 if gnome-extensions enable "$UUID" 2>/dev/null; then
   ok "Extension enabled"
@@ -84,58 +112,11 @@ fi
 echo
 if gnome-extensions list 2>/dev/null | grep -q '^liquid-glass@'; then
   ok "Liquid Glass extension found"
-  echo
-  read -r -p "  Apply a Liquid Glass profile to the Control Center? [Y/n] " RISPOSTA || RISPOSTA="y"
-  RISPOSTA="${RISPOSTA:-y}"
-  case "$RISPOSTA" in
-    n|N)
-      info "Profile not applied. You can do it later with:"
-      info "  ./liquid-glass/applica-profilo.sh 1"
-      ;;
-    *)
-      echo
-      info "Liquid Glass blur levels:"
-      info "  0 = no blur   0.5 = barely there   1 = light (clean)   2 = medium   3 = strong"
-      read -r -p "  Blur level? [0, 0.5, 1-3, default 1] " LIVELLO || LIVELLO="1"
-      LIVELLO="${LIVELLO:-1}"
-      case "$LIVELLO" in
-        0) PROFILE="$SRC_DIR/liquid-glass/liquid_glass_settings(NO_BLUR).txt";          NOME="0 — no blur" ;;
-        0.5|05|0,5) PROFILE="$SRC_DIR/liquid-glass/liquid_glass_settings(BLUR-05-MINIMO).txt"; NOME="0.5 — barely there" ;;
-        1) PROFILE="$SRC_DIR/liquid-glass/liquid_glass_settings(BLUR-1-LEGGERO).txt";   NOME="1 — light blur" ;;
-        2) PROFILE="$SRC_DIR/liquid-glass/liquid_glass_settings(BLUR-2-MEDIO).txt";     NOME="2 — medium blur" ;;
-        3) PROFILE="$SRC_DIR/liquid-glass/liquid_glass_settings(BLUR-3-FORTE).txt";     NOME="3 — strong blur" ;;
-        *)
-          warn "Unknown level '$LIVELLO', using 1 (light)."
-          PROFILE="$SRC_DIR/liquid-glass/liquid_glass_settings(BLUR-1-LEGGERO).txt"
-          NOME="1 — light blur"
-          ;;
-      esac
-      if [ -f "$PROFILE" ]; then
-        # A fresh machine has nothing to preserve, so the whole profile is
-        # loaded and the look is established in one go. Re-running this
-        # installer on an already tuned machine must not throw that tuning
-        # away, so it then writes only the blur radii.
-        if dconf dump "$LG_PATH" | grep -q '^glass-profile-shape-n='; then
-          if "$SRC_DIR/liquid-glass/applica-profilo.sh" "$LIVELLO"; then
-            ok "Blur level applied, optics kept: $NOME"
-          else
-            warn "Could not apply the level. Do it later with:"
-            warn "  ./liquid-glass/applica-profilo.sh $LIVELLO"
-          fi
-        else
-          dconf load "$LG_PATH" < "$PROFILE"
-          ok "Profile applied: $NOME"
-        fi
-      else
-        warn "Profile file not found: $PROFILE"
-      fi
-      ;;
-  esac
+  info "The Pulsar Liquid Glass repo ships the tuned glass levels as defaults."
 else
   warn "Liquid Glass extension NOT found."
   warn "Without it the Control Center still works, just without the glass look."
-  warn "Install Liquid Glass and then apply a profile with:"
-  warn "  ./liquid-glass/applica-profilo.sh no-blur"
+  warn "Install it from https://github.com/Agnell02010/Pulsar-Liquid-Glass"
 fi
 
 # --------------------------------------------------- desktop launchers

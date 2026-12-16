@@ -10,7 +10,7 @@
   <schema id="org.gnome.shell.extensions.macos-control-centre-lg.layout"
           path="/org/gnome/shell/extensions/macos-control-centre-lg/layout/">
     <key name="layout" type="s">
-      <default>'[]'</default>
+      <default>'[{"id":"wifi","span":2,"col":0,"row":0},{"id":"media","span":2,"col":2,"row":0},{"id":"bluetooth","span":2,"col":0,"row":1},{"id":"night","span":2,"col":0,"row":2},{"id":"stage","span":1,"col":2,"row":2},{"id":"mirror","span":1,"col":3,"row":2},{"id":"dark","span":1,"col":0,"row":3},{"id":"shot","span":1,"col":1,"row":3},{"id":"focus","span":2,"col":2,"row":3},{"id":"display","span":4,"col":0,"row":4},{"id":"sound","span":4,"col":0,"row":5}]'</default>
       <summary>Control Center layout</summary>
       <description>JSON list of {id, span}. Order is the packing order; span 1 draws a block as a circle, span 2 as a pill (only the toggles can change). An id that is absent is removed from the grid.</description>
     </key>

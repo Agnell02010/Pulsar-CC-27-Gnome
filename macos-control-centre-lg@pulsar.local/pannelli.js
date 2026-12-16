@@ -4,11 +4,30 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import Cairo from 'gi://cairo';
+import Meta from 'gi://Meta';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import {jiggle} from './jiggle.js';
+
 const NONE = Gio.DBusCallFlags.NONE;
 const EASE = Clutter.AnimationMode.EASE_OUT_QUAD;
+
+/* The pull of a block dragged in the editor (the "trascinami" of the GTK demo,
+ * here for the Control Centre). It follows the SPEED of the hand, like the
+ * slider does, not the distance: drag and hold still and the block goes back to
+ * its normal shape under the finger.
+ *   DRAG_SPEED_FULL  hand speed (px/s) that reaches the full stretch
+ *   DRAG_STRETCH     extra scale along the movement at full speed
+ *   DRAG_CROSS       how much the other axis gives in (0 = none)
+ *   DRAG_UP/DRAG_DOWN how fast the stretch follows a speed up / a stop
+ *   RELEASE_JIGGLE   amplitude of the wobble when you let go */
+const DRAG_SPEED_FULL = 1100;
+const DRAG_STRETCH = 0.18;
+const DRAG_CROSS = 0.35;
+const DRAG_UP = 0.55;
+const DRAG_DOWN = 0.28;
+const RELEASE_JIGGLE = 0.07;
 
 function warn(msg) {
     try { console.warn(`macos-cc: ${msg}`); } catch (e) {}
@@ -1624,6 +1643,29 @@ export function crea(ext, h) {
         return out;
     }
 
+    /* The packed layout READ-ONLY: same maths as packGrid, but it does not
+     * write the cells back. A drag needs this picture once, when the hand
+     * grabs a block: re-packing and re-writing the layout on every pointer
+     * sample was what made a block carried around the middle of the panel
+     * stutter, and because the pack moved the saved cells under it, it was
+     * also what made the drop land one cell off now and then. */
+    function packedSnapshot(skipId = null) {
+        const defs = layoutDefs();
+        const order = readingOrder(skipId);
+        const cells = packOrder(order);
+        const out = [];
+        for (const id of order) {
+            const it = gridLayout.find((e) => e.id === id);
+            const def = defs[id];
+            const c = cells.get(id);
+            if (!it || !def || !def.actor || !c)
+                continue;
+            const {sx, sy} = spanOf(def, it);
+            out.push({id, def, spanX: sx, spanY: sy, col: c.col, row: c.row});
+        }
+        return out;
+    }
+
     /* A pill and a round block are the same pod seen at two sizes: at span 1 the
      * text block is hidden and the whole pod becomes the target, like the four
      * round buttons (`.mac-tile-sq` in the CSS gives it the 70px box the
@@ -1632,7 +1674,15 @@ export function crea(ext, h) {
      * the two lines of text fade — instead of the pod snapping to the new size
      * while everything around it slides. */
     const MORPH_MS = 240;
+const MORPH_JIGGLE = 0.04;   // the wobble when a block turns pill <-> circle
     const MORPH_EASE = Clutter.AnimationMode.EASE_OUT_CUBIC;
+    /* The shape change is a piece of glass being poured into another mould: it
+     * overshoots its target a little and comes back. Used only while morphing,
+     * never on a plain layout pass. */
+    const MORPH_POUR = Clutter.AnimationMode.EASE_OUT_BACK;
+    /* How many px the glass slides while it changes shape (it comes in from the
+     * side the material is going and settles). */
+    const MORPH_SLIDE = 8;
     /* How far the two lines travel while they dissolve (and come back from). */
     const TEXT_SLIDE = 16;
     function fitToggle(t, span, animate = false) {
@@ -1650,7 +1700,7 @@ export function crea(ext, h) {
                     return;
                 if (morph) {
                     try {
-                        a.ease({width: aw, height: ah, duration: MORPH_MS, mode: MORPH_EASE});
+                        a.ease({width: aw, height: ah, duration: MORPH_MS, mode: MORPH_POUR});
                         return;
                     } catch (e) { /* no transition on this actor: set it */ }
                 }
@@ -1661,12 +1711,27 @@ export function crea(ext, h) {
                     return;
                 if (morph) {
                     try {
-                        a.ease({x: ax, y: ay, duration: MORPH_MS, mode: MORPH_EASE});
+                        a.ease({x: ax, y: ay, duration: MORPH_MS, mode: MORPH_POUR});
                         return;
                     } catch (e) { /* no transition on this actor: set it */ }
                 }
                 a.set_position(ax, ay);
             };
+            /* The glass itself slides: the whole pod drifts in from the side the
+             * shape is going (applyGrid has zeroed the translation just before
+             * calling here, and the cell never moves), so the Liquid Glass
+             * surface is carried into its new outline instead of only being
+             * resized in place. `sq` is the shape it is becoming. */
+            if (morph) {
+                t.translation_x = sq ? MORPH_SLIDE : -MORPH_SLIDE;
+                try {
+                    t.ease({
+                        translation_x: 0,
+                        duration: MORPH_MS,
+                        mode: MORPH_POUR,
+                    });
+                } catch (e) { t.translation_x = 0; }
+            }
             size(t, w, h);
             size(t.shape, w, h);
             if (sq)
@@ -1743,6 +1808,13 @@ export function crea(ext, h) {
             }
             t._macPodExpX = 2.88;
             t._macPodExpY = 1.9;
+            /* Pill <-> circle: the block has just changed shape, so it gets the
+             * same wobble as a press, on its own, right now. `morph` is true
+             * ONLY on a real shape change: using `animate` made every block in
+             * the panel wobble on any layout pass (a drop, an add), which is
+             * exactly the "they all dance" of the release. */
+            if (morph && t)
+                jiggle(t, {amp: MORPH_JIGGLE, response: 0.30, damping: 0.30});
         } catch (e) { fail(e, 'fit toggle'); }
     }
 
@@ -1845,6 +1917,14 @@ export function crea(ext, h) {
                     a.get_parent()?.remove_child(a);
                     grid.add_child(a);
                 }
+                // Cleared BEFORE the morph: fitToggle uses the translation to
+                // slide the glass into its new shape.
+                a.translation_x = 0;
+                a.translation_y = 0;
+                /* The id lives on the pod ALL the time, not only in the editor:
+                 * the press handler finds the pod through it, and a pod you
+                 * cannot name is a pod you cannot pull. */
+                attachDrag(p.id, a);
                 if (p.def.kind === 'toggle')
                     fitToggle(a, p.spanX, animate && !freshPods.has(p.id));
                 else if (p.def.kind === 'circle') {
@@ -1859,8 +1939,6 @@ export function crea(ext, h) {
                     a.shape?.set_size(w, h);
                 }
                 const x = colX(p.col);
-                a.translation_x = 0;
-                a.translation_y = 0;
                 if (animate && !badges.has(a))
                     a.ease({x, y, duration: 190, mode: EASE});
                 else
@@ -2034,28 +2112,31 @@ export function crea(ext, h) {
      * whole list is packed again, so the neighbours shift by one and nothing is
      * left behind in a hole. Used for the live preview and for the commit, so
      * what you see during the drag is exactly what you get. */
-    function previewCells(id, targetCol, targetRow) {
-        if (!gridLayout.some((e) => e.id === id) || !layoutDefs()[id])
-            return null;
-        const others = readingOrder(id);
+    function previewCells(id, targetCol, targetRow, base = null) {
         const defs = layoutDefs();
-        const draggedIt = gridLayout.find((e) => e.id === id) || {};
+        const draggedIt = gridLayout.find((e) => e.id === id);
+        if (!draggedIt || !defs[id])
+            return null;
         const ds = spanOf(defs[id], draggedIt);
         const dragArea = ds.sx * ds.sy;
+        /* `base` is the drag's frozen picture of the other blocks: the same
+         * list every time, so a move of three pixels cannot reorder anything
+         * by itself. Without it (a drop) it is taken now. */
+        const others = base || packedSnapshot(id);
+        const order = others.map((p) => p.id);
         let idx = others.length;
         for (let i = 0; i < others.length; i++) {
-            const it = gridLayout.find((e) => e.id === others[i]) || {};
-            const s = spanOf(defs[others[i]], it);
-            const r = it.row ?? 0;
-            const c = it.col ?? 0;
+            const p = others[i];
+            const r = p.row;
+            const c = p.col;
             // Dropped on a block: the two swap places. A block at least as big
             // as the target slides in front of it (it takes that place); a
             // smaller one goes behind it, otherwise the big one would be the
             // one that moves and the drop would look like nothing happened.
-            const covers = targetRow >= r && targetRow < r + s.sy &&
-                targetCol >= c && targetCol < c + s.sx;
+            const covers = targetRow >= r && targetRow < r + p.spanY &&
+                targetCol >= c && targetCol < c + p.spanX;
             if (covers) {
-                idx = dragArea >= s.sx * s.sy ? i : i + 1;
+                idx = dragArea >= p.spanX * p.spanY ? i : i + 1;
                 break;
             }
             if (r > targetRow || (r === targetRow && c > targetCol)) {
@@ -2063,8 +2144,8 @@ export function crea(ext, h) {
                 break;
             }
         }
-        others.splice(idx, 0, id);
-        return packOrder(others);
+        order.splice(idx, 0, id);
+        return packOrder(order);
     }
 
     /* Pixel position of every block for a set of cells: same maths as
@@ -2108,25 +2189,29 @@ export function crea(ext, h) {
             const a = def && def.actor;
             if (!a || a === skipActor)
                 continue;
-            if (Math.round(a.x) === p.x && Math.round(a.y) === p.y)
+            // A couple of pixels of travel is enough to show the block moved:
+            // with the frozen grid below, the hit-test is cheap and precise.
+            if (Math.round(a.x) === Math.round(p.x) && Math.round(a.y) === Math.round(p.y))
                 continue;
             try {
-                a.ease({x: p.x, y: p.y, duration: 150, mode: EASE});
+                a.ease({x: p.x, y: p.y, duration: 130, mode: EASE});
                 const ov = badges.get(a);
                 if (ov) {
                     ov.remove_all_transitions();
-                    ov.ease({x: p.x, y: p.y, duration: 150, mode: EASE});
+                    ov.ease({x: p.x, y: p.y, duration: 130, mode: EASE});
                 }
             } catch (e) {}
         }
     }
 
-    /* The cell under the centre of the block being dragged. */
-    function targetCell(actor) {
+    /* The cell under the centre of the block being dragged. During a drag the
+     * rows come from the frozen picture taken at the grab: the grid must not
+     * move under the block while it is being carried over it. */
+    function targetCell(actor, base = null, metrics = null) {
         const cx = actor.x + actor.width / 2;
         const cy = actor.y + actor.height / 2;
-        const placed = packGrid();
-        const {heights, tops} = rowMetrics(placed);
+        const snap = base || (drag && drag.snap) || packedSnapshot(actor._macPodId);
+        const {heights, tops} = metrics || (drag && drag.metrics) || rowMetrics(snap);
         const rows = Math.max(1, heights.length);
         const rowTop = (r) => tops[r] !== undefined
             ? tops[r]
@@ -2144,14 +2229,23 @@ export function crea(ext, h) {
         return {col: Math.max(0, Math.min(GRID_COLS - 1, col)), row};
     }
 
-    function updateTarget() {
+    function updateTarget(force = false) {
         if (!drag)
             return;
-        const t = targetCell(drag.actor);
+        /* A cell only changes once the block has travelled a good part of it:
+         * hit-testing on every sample of the pointer was pure waste, and right
+         * on a boundary it also made the neighbours flicker between two cells.
+         * Three pixels of dead zone kills both without any feel of lag. */
+        if (!force && Math.abs(drag.actor.x - drag.tx) < 3 &&
+            Math.abs(drag.actor.y - drag.ty) < 3)
+            return;
+        drag.tx = drag.actor.x;
+        drag.ty = drag.actor.y;
+        const t = targetCell(drag.actor, drag.snap, drag.metrics);
         if (drag.target && drag.target.col === t.col && drag.target.row === t.row)
             return;
         drag.target = t;
-        const cells = previewCells(drag.id, t.col, t.row);
+        const cells = previewCells(drag.id, t.col, t.row, drag.snap);
         if (cells) {
             drag.preview = cells;
             showPreview(cells, drag.actor);
@@ -2201,11 +2295,41 @@ export function crea(ext, h) {
 
     function startDragAt(pod, x, y) {
         try {
+            /* The grid the drop will land in, frozen now: the block is grabbed
+             * in one layout and carried over it, instead of every pointer sample
+             * re-packing (and rewriting) the panel under itself. */
+            const snap = packedSnapshot(pod._macPodId);
             drag = {
                 id: pod._macPodId, actor: pod, sx: x, sy: y,
                 ox: pod.x, oy: pod.y, moved: false, stageId: 0, watchId: 0,
                 target: null, preview: null,
+                snap, metrics: rowMetrics(snap),
+                tx: pod.x, ty: pod.y, px: x, py: y,
+                lastX: x, lastY: y,
             };
+            /* The block is pulled from the point you grabbed: the pivot sits
+             * under the finger, so the stretch grows away from it instead of
+             * sliding the block out from under the pointer. */
+            try {
+                const gw = Math.max(1, pod.width);
+                const gh = Math.max(1, pod.height);
+                pod.set_pivot_point(
+                    Math.min(1, Math.max(0, (x - pod.x) / gw)),
+                    Math.min(1, Math.max(0, (y - pod.y) / gh)));
+                pod.remove_all_transitions();
+            } catch (e) { /* ignore */ }
+            /* Grabbed: the block keeps its own shape. It will stretch only
+             * while it is actually moving (see dragTo). */
+            drag.pull = 0;
+            drag.ux = 1;
+            drag.uy = 0;
+            drag.lastMs = GLib.get_monotonic_time() / 1000;
+            drag.lastX = x;
+            drag.lastY = y;
+            try {
+                pod.scale_x = 1;
+                pod.scale_y = 1;
+            } catch (e) { /* ignore */ }
             grid.set_child_above_sibling(pod, null);
             const ov = badges.get(pod);
             if (ov)
@@ -2213,6 +2337,13 @@ export function crea(ext, h) {
             /* If the release never arrives (the pointer left the shell, the menu
              * was closed mid-drag, a grab ate the event), the drag used to stay
              * armed forever and every later press was swallowed. */
+            /* The shape decays on its own clock: it must not depend on the hand
+             * sending another event, which is what kept it stretched. */
+            drag.pullId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+                if (!drag || !drag.pullId)
+                    return GLib.SOURCE_REMOVE;
+                return decayPull(drag);
+            });
             drag.watchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 15000, () => {
                 if (drag && drag.watchId) {
                     drag.watchId = 0;
@@ -2229,10 +2360,49 @@ export function crea(ext, h) {
         startDragAt(actor, x, y);
         return Clutter.EVENT_STOP;
     }
+    /* Writes the current pull on the actor: scaled ALONG the movement, squeezed
+     * across it. Separate from the input because a timer also calls it while
+     * the hand is still, so the block goes back to its own shape by itself. */
+    function applyPull(d) {
+        if (!d)
+            return;
+        const s = DRAG_STRETCH * d.pull;
+        /* A pod pulled outside the editor is held down at the same time: the
+         * stretch rides on the pressed scale, otherwise writing 1 + s would
+         * flick it back to full size with the finger still on it. */
+        const base = d.base ?? 1;
+        try {
+            d.actor.scale_x = base * (1 + s * (d.ux - DRAG_CROSS * d.uy));
+            d.actor.scale_y = base * (1 + s * (d.uy - DRAG_CROSS * d.ux));
+        } catch (e) { /* actor already gone */ }
+    }
+
+    /* Held with no movement for a frame: the pull fades. This is what makes the
+     * block settle under a finger that stopped, instead of staying stretched
+     * just because the pointer is still far from where it grabbed. */
+    function decayPull(d) {
+        if (!d)
+            return GLib.SOURCE_REMOVE;
+        const idleMs = GLib.get_monotonic_time() / 1000 - d.lastMs;
+        if (idleMs > 24)
+            d.pull += (0 - d.pull) * DRAG_DOWN;
+        if (d.pull < 0.002)
+            d.pull = 0;
+        applyPull(d);
+        return GLib.SOURCE_CONTINUE;
+    }
+
     /* The actual movement, shared by the event path and the pointer poll. */
     function dragTo(x, y) {
         if (!drag)
             return;
+        /* The stage event and the per-frame pointer read report the same
+         * sample: the second one has nothing to add, and doing the whole move
+         * twice per frame was half of the work for no visible gain. */
+        if (drag.px === x && drag.py === y)
+            return;
+        drag.px = x;
+        drag.py = y;
         const dx = x - drag.sx;
         const dy = y - drag.sy;
         if (!drag.moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3))
@@ -2245,6 +2415,28 @@ export function crea(ext, h) {
             ov.set_position(drag.actor.x, drag.actor.y);
         // Live reorder: the neighbours slide out of the way as you move.
         updateTarget();
+        /* The pull follows the SPEED of the hand (px/s), like a slider's
+         * rubber band: moving fast stretches the block along the movement and
+         * squeezes it across, standing still lets it settle back to its own
+         * shape even with the finger still on it. `drag.pull` is smoothed so a
+         * frame hiccup cannot flick the shape, and it falls faster than it
+         * rises so it never looks sticky. Written AFTER updateTarget(), which
+         * touches the layout, so nothing can wipe it in the same frame. */
+        const nowMs = GLib.get_monotonic_time() / 1000;
+        const dtS = Math.max(1, nowMs - drag.lastMs) / 1000;
+        const vx = (x - drag.lastX) / dtS;
+        const vy = (y - drag.lastY) / dtS;
+        const speed = Math.hypot(vx, vy);
+        drag.lastMs = nowMs;
+        drag.lastX = x;
+        drag.lastY = y;
+        if (speed > 40) {
+            drag.ux = Math.abs(vx) / speed;
+            drag.uy = Math.abs(vy) / speed;
+        }
+        const target = Math.min(1, speed / DRAG_SPEED_FULL);
+        drag.pull += (target - drag.pull) * (target > drag.pull ? DRAG_UP : DRAG_DOWN);
+        applyPull(drag);
     }
 
     function dragEvent(ev) {
@@ -2274,6 +2466,23 @@ export function crea(ext, h) {
             if (d.watchId)
                 GLib.source_remove(d.watchId);
         } catch (e) {}
+        try {
+            if (d.pullId)
+                GLib.source_remove(d.pullId);
+        } catch (e) {}
+
+        /* Back to rest, then the release jiggle: the block settles with a
+         * short wobble instead of snapping to 1. */
+        try {
+            // Exactly the shape it had before the grab: base scale, pivot back
+            // to the centre, so nothing is left squashed when the finger lifts.
+            d.actor.remove_all_transitions();
+            d.actor.scale_x = 1;
+            d.actor.scale_y = 1;
+            d.actor.set_pivot_point(0.5, 0.5);
+            if (d.moved)
+                jiggle(d.actor, {amp: RELEASE_JIGGLE, response: 0.30, damping: 0.28});
+        } catch (e) { /* actor already gone */ }
 
         if (!d.moved) {
             applyGrid(false);   // put it back where it was
@@ -2283,8 +2492,8 @@ export function crea(ext, h) {
          * block takes the cell under its centre and the blocks that made room
          * stay where they slid to. The last few pixels are animated, so the pod
          * settles into its cell instead of snapping. */
-        const t = targetCell(d.actor);
-        const cells = previewCells(d.id, t.col, t.row) || d.preview;
+        const t = targetCell(d.actor, d.snap, rowMetrics(d.snap));
+        const cells = previewCells(d.id, t.col, t.row, d.snap) || d.preview;
         if (!cells) {
             applyGrid(true);
             return;
@@ -2315,6 +2524,133 @@ export function crea(ext, h) {
             commit();
     }
 
+    /* ---------- the pull of a pod you press, outside the editor ----------
+     * The GTK buttons are pieces of jelly: press one, drag it, and it follows
+     * the finger, stretches with the speed of the movement and comes home when
+     * you let go. The pods do the same here, with the same stretch the editor
+     * uses — and not one cell changes: the piece leaves its place for a moment,
+     * the panel stays exactly as it was.
+     *   TUG_MAX    soft limit of the pull, in px
+     *   TUG_START  travel before a press turns into a pull (a tap stays a tap)
+     *   TUG_BACK   time to come home when you let go */
+    const TUG_MAX = 62;
+    const TUG_START = 5;
+    const TUG_BACK = 320;
+    const TUG_PRESS = 0.94;   // the pressed scale the stretch rides on
+
+    let tug = null;
+
+    /* Soft limit: the first pixels follow the finger almost one to one, then
+     * the pull saturates, so the pod cannot run away from the panel. */
+    const soft = (d, max) => d * (max / (max + Math.abs(d)));
+
+    function startTug(pod, x, y) {
+        if (!pod || tug)
+            return;
+        // The sliders are dragged already: pulling the pod while the bar
+        // follows the same finger would fight the value change.
+        const def = layoutDefs()[pod._macPodId];
+        if (def && def.kind === 'slider')
+            return;
+        try {
+            const [ax, ay] = pod.get_transformed_position();
+            const gw = Math.max(1, pod.width);
+            const gh = Math.max(1, pod.height);
+            // Pivot under the finger: the glass gives way there and the far
+            // edge is what comes in, like pressing a soft material.
+            if (Number.isFinite(ax) && Number.isFinite(ay)) {
+                pod.set_pivot_point(
+                    Math.min(1, Math.max(0, (x - ax) / gw)),
+                    Math.min(1, Math.max(0, (y - ay) / gh)));
+            }
+            pod.remove_all_transitions();
+            tug = {
+                actor: pod, sx: x, sy: y,
+                tx: pod.translation_x, ty: pod.translation_y,
+                moved: false, pull: 0, ux: 1, uy: 0, base: TUG_PRESS,
+                lastMs: GLib.get_monotonic_time() / 1000,
+                lastX: x, lastY: y, px: x, py: y,
+            };
+        } catch (e) { tug = null; }
+    }
+
+    function tugTo(x, y) {
+        if (!tug)
+            return;
+        if (tug.px === x && tug.py === y) {
+            /* Hand still but finger down: the glass lets go of the stretch, so
+             * it does not stay deformed just because the pointer stopped. */
+            if (tug.moved && tug.pull > 0) {
+                tug.pull += (0 - tug.pull) * DRAG_DOWN;
+                if (tug.pull < 0.002)
+                    tug.pull = 0;
+                applyPull(tug);
+            }
+            return;
+        }
+        tug.px = x;
+        tug.py = y;
+        const dx = x - tug.sx;
+        const dy = y - tug.sy;
+        if (!tug.moved && Math.hypot(dx, dy) > TUG_START)
+            tug.moved = true;
+        if (!tug.moved)
+            return;
+        try {
+            tug.actor.translation_x = tug.tx + soft(dx, TUG_MAX);
+            tug.actor.translation_y = tug.ty + soft(dy, TUG_MAX);
+        } catch (e) { return; }
+        // Same speed-driven stretch as the editor's reorder.
+        const nowMs = GLib.get_monotonic_time() / 1000;
+        const dtS = Math.max(1, nowMs - tug.lastMs) / 1000;
+        const vx = (x - tug.lastX) / dtS;
+        const vy = (y - tug.lastY) / dtS;
+        const speed = Math.hypot(vx, vy);
+        tug.lastMs = nowMs;
+        tug.lastX = x;
+        tug.lastY = y;
+        if (speed > 40) {
+            tug.ux = Math.abs(vx) / speed;
+            tug.uy = Math.abs(vy) / speed;
+        }
+        const target = Math.min(1, speed / DRAG_SPEED_FULL);
+        tug.pull += (target - tug.pull) * (target > tug.pull ? DRAG_UP : DRAG_DOWN);
+        applyPull(tug);
+    }
+
+    function endTug() {
+        const t = tug;
+        tug = null;
+        if (!t)
+            return;
+        try {
+            t.actor.remove_all_transitions();
+            if (!t.moved) {
+                // A plain press: the shape belongs to the press animation.
+                t.actor.translation_x = t.tx;
+                t.actor.translation_y = t.ty;
+                return;
+            }
+            // Home with a spring, then the pivot goes back to the middle so the
+            // next press, the entrance and the jiggle all start from there.
+            t.actor.ease({
+                translation_x: t.tx,
+                translation_y: t.ty,
+                duration: TUG_BACK,
+                mode: Clutter.AnimationMode.EASE_OUT_BACK,
+                onComplete: () => {
+                    try {
+                        t.actor.set_pivot_point(0.5, 0.5);
+                        t.actor.translation_x = t.tx;
+                        t.actor.translation_y = t.ty;
+                        t.actor.scale_x = 1;
+                        t.actor.scale_y = 1;
+                    } catch (e) { /* gone */ }
+                },
+            });
+        } catch (e) { /* gone */ }
+    }
+
     /* Which pod is under the pointer? The press is taken once, on the stage,
      * and resolved here: a pod is built from St.Buttons (the option disc, the
      * text area, the slider) and those children own the press, so hooking each
@@ -2335,16 +2671,18 @@ export function crea(ext, h) {
     }
 
     function onEditPress(_stage, ev) {
-        if (!editMode)
-            return Clutter.EVENT_PROPAGATE;
         const t = ev.type();
         if (t !== Clutter.EventType.BUTTON_PRESS && t !== Clutter.EventType.TOUCH_BEGIN)
             return Clutter.EVENT_PROPAGATE;
         if (drag)
             endDrag();   // a release that never arrived
+        if (tug)
+            endTug();
         let target = null;
+        let x = 0;
+        let y = 0;
         try {
-            const [x, y] = ev.get_coords();
+            [x, y] = ev.get_coords();
             target = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
         } catch (e) {
             return Clutter.EVENT_PROPAGATE;
@@ -2352,7 +2690,14 @@ export function crea(ext, h) {
         const pod = podUnder(target);
         if (!pod)
             return Clutter.EVENT_PROPAGATE;   // a handle, the drawer, the button…
-        return beginDrag(pod._macPodId, pod, ev);
+        if (editMode)
+            return beginDrag(pod._macPodId, pod, ev);
+        /* Outside the editor a pod is still a piece of jelly: press it and pull
+         * it, and it follows the finger and springs back. The press itself is
+         * left to the pod, so a plain tap is still a tap. */
+        startTug(pod, x, y);
+        startPointerWatch();
+        return Clutter.EVENT_PROPAGATE;
     }
 
     function attachDrag(id, actor) {
@@ -2625,57 +2970,94 @@ export function crea(ext, h) {
      * finishes a drag: no synthetic press/motion/release has to travel through
      * the menu's modal grab, which is where the real mouse kept getting lost. */
     let pointerWatchId = 0;
+    let pointerWatchFrame = false;   // the pending source is a compositor later
     let pointerWasDown = false;
+
+    /* One sample per DRAWN frame, on the compositor's clock, instead of a 16 ms
+     * timer. The timer drifts against the frame clock: it fired twice inside
+     * one frame and then skipped one, so a block carried with an even hand
+     * still juddered, and the sample could be up to a frame old. This runs
+     * right before the panel is drawn, with the newest pointer position there
+     * is, so what moves is what you see. */
+    function watchTick() {
+        pointerWatchId = 0;
+        pointerWatchFrame = false;
+        // Runs while the editor is open (to catch a press the menu's grab
+        // swallows) and while a pod is being pulled.
+        if (!editMode && !tug)
+            return GLib.SOURCE_REMOVE;
+        let ptr = null;
+        try {
+            ptr = global.get_pointer();
+        } catch (e) {
+            return GLib.SOURCE_REMOVE;   // no pointer access: event path only
+        }
+        if (!ptr || ptr.length < 3)
+            return GLib.SOURCE_REMOVE;
+        const [x, y, mods] = ptr;
+        const down = !!(mods & Clutter.ModifierType.BUTTON1_MASK);
+        if (editMode && down && !pointerWasDown && !drag && !tug) {
+            let target = null;
+            try {
+                target = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE,
+                    Math.round(x), Math.round(y));
+            } catch (e) {}
+            const pod = podUnder(target);
+            if (pod)
+                startDragAt(pod, x, y);
+        }
+        if (drag) {
+            if (down)
+                dragTo(x, y);
+            else
+                endDrag();
+        } else if (tug) {
+            if (down)
+                tugTo(x, y);
+            else
+                endTug();
+        }
+        pointerWasDown = down;
+        schedulePointerWatch();
+        return GLib.SOURCE_REMOVE;
+    }
+
+    function schedulePointerWatch() {
+        if (pointerWatchId || (!editMode && !tug))
+            return;
+        try {
+            pointerWatchId = global.compositor.get_laters().add(
+                Meta.LaterType.BEFORE_REDRAW, watchTick);
+            pointerWatchFrame = true;
+        } catch (e) {
+            // A shell without laters: the timer is still better than nothing.
+            pointerWatchFrame = false;
+            try {
+                pointerWatchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+                    pointerWatchId = 0;
+                    return watchTick();
+                });
+            } catch (e2) { pointerWatchId = 0; }
+        }
+    }
 
     function startPointerWatch() {
         if (pointerWatchId)
             return;
         pointerWasDown = false;
-        try {
-            pointerWatchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
-                if (!editMode) {
-                    pointerWatchId = 0;
-                    return GLib.SOURCE_REMOVE;
-                }
-                let ptr = null;
-                try {
-                    ptr = global.get_pointer();
-                } catch (e) {
-                    pointerWatchId = 0;   // no pointer access: event path only
-                    return GLib.SOURCE_REMOVE;
-                }
-                if (!ptr || ptr.length < 3) {
-                    pointerWatchId = 0;
-                    return GLib.SOURCE_REMOVE;
-                }
-                const [x, y, mods] = ptr;
-                const down = !!(mods & Clutter.ModifierType.BUTTON1_MASK);
-                if (down && !pointerWasDown && !drag) {
-                    let target = null;
-                    try {
-                        target = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE,
-                            Math.round(x), Math.round(y));
-                    } catch (e) {}
-                    const pod = podUnder(target);
-                    if (pod)
-                        startDragAt(pod, x, y);
-                }
-                if (drag) {
-                    if (down)
-                        dragTo(x, y);
-                    else
-                        endDrag();
-                }
-                pointerWasDown = down;
-                return GLib.SOURCE_CONTINUE;
-            });
-        } catch (e) { fail(e, 'pointer watch'); }
+        schedulePointerWatch();
     }
 
     function stopPointerWatch() {
         if (pointerWatchId) {
-            try { GLib.source_remove(pointerWatchId); } catch (e) {}
+            try {
+                if (pointerWatchFrame)
+                    global.compositor.get_laters().remove(pointerWatchId);
+                else
+                    GLib.source_remove(pointerWatchId);
+            } catch (e) {}
             pointerWatchId = 0;
+            pointerWatchFrame = false;
         }
         pointerWasDown = false;
     }
@@ -2691,15 +3073,10 @@ export function crea(ext, h) {
         if (on) {
             rebuildBadges();
             mutePods(true);
-            if (!editStageId)
-                editStageId = global.stage.connect('captured-event', onEditPress);
             startPointerWatch();
         } else {
+            endTug();
             stopPointerWatch();
-            if (editStageId) {
-                try { global.stage.disconnect(editStageId); } catch (e) {}
-                editStageId = 0;
-            }
             mutePods(false);
             clearBadges();
             // A drag cancelled by leaving edit mode leaves the neighbours at
@@ -2853,6 +3230,11 @@ export function crea(ext, h) {
             const panel = ext._panel;
             if (!panel)
                 return;
+            /* The press of a pod is taken on the stage, not on the pod: in the
+             * editor the menu's grab eats it, and outside the editor the pod is
+             * a piece of jelly you can pull. One handler, connected once. */
+            if (!editStageId)
+                editStageId = global.stage.connect('captured-event', onEditPress);
             const defs = layoutDefs();
             const pods = Object.values(defs).map((d) => d.actor).filter((a) => a);
             if (pods.length < Object.keys(defs).length) {
@@ -3604,6 +3986,8 @@ export function crea(ext, h) {
         closing = true;
         gen++;
         currentKind = null;
+        // A pod pulled when the panel closes must not stay off its place.
+        endTug();
         stopBtDiscovery();
         if (detailRoot) { try { detailRoot.hide(); detailRoot.opacity = 0; detailRoot.scale_x = 1; detailRoot.scale_y = 1; } catch (e) {} }
         togGLassen(true);
@@ -3614,6 +3998,12 @@ export function crea(ext, h) {
 
     function destroy() {
         gen++;
+        endTug();
+        stopPointerWatch();
+        if (editStageId) {
+            try { global.stage.disconnect(editStageId); } catch (e) {}
+            editStageId = 0;
+        }
         stopTilePoll();
         if (schemeId && iface) {
             try { iface.disconnect(schemeId); } catch (e) {}
